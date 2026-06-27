@@ -63,6 +63,19 @@ fi
 install -d -m 0755 "$ROOT/etc/kmscon"
 install -m 0644 "$TPL/kmscon.conf" "$ROOT/etc/kmscon/kmscon.conf"
 
+# Console autostart machinery (inert until `kmscon-pi enable`):
+#   /usr/bin/kmscon-pi          CLI: enable/disable/status
+#   /usr/bin/kmscon-pi-launch   sourced launcher: proven kmscon takeover+watchdog
+#   /etc/profile.d/zz-kmscon-pi.sh  login-shell hook, gated by the conffile
+#   /etc/default/kmscon-pi      the conffile holding the on/off + knobs
+install -d -m 0755 "$ROOT/usr/bin"
+install -m 0755 "$TPL/usr/bin/kmscon-pi"        "$ROOT/usr/bin/kmscon-pi"
+install -m 0755 "$TPL/usr/bin/kmscon-pi-launch" "$ROOT/usr/bin/kmscon-pi-launch"
+install -d -m 0755 "$ROOT/etc/profile.d"
+install -m 0755 "$TPL/etc/profile.d/zz-kmscon-pi.sh" "$ROOT/etc/profile.d/zz-kmscon-pi.sh"
+install -d -m 0755 "$ROOT/etc/default"
+install -m 0644 "$TPL/etc/default/kmscon-pi" "$ROOT/etc/default/kmscon-pi"
+
 # --- 4. Depends -------------------------------------------------------------
 # Prefer dpkg-shlibdeps (exact, versioned, derived from the actual ELF). It is
 # fragile in a minimal env (needs a debian/control and the depended libs known
@@ -110,6 +123,10 @@ EOF
   fi
 }
 DEPENDS="$(compute_depends)"
+# kbd provides kbd_mode, used by the launcher/watchdog to un-stick the keyboard
+# after a failed VT takeover. Tiny and effectively always present, but make it
+# explicit. Appended here so it's added exactly once on either depends path.
+DEPENDS="$DEPENDS, kbd"
 
 # --- 5. DEBIAN control dir --------------------------------------------------
 install -d -m 0755 "$ROOT/DEBIAN"
@@ -134,8 +151,11 @@ Description: kmscon system console for Raspberry Pi ($VARIANT)
  The $VARIANT variant targets the matching Pi rendering path.
 EOF
 
-# conffile: admin edits to the console config survive upgrades.
-printf '%s\n' "/etc/kmscon/kmscon.conf" > "$ROOT/DEBIAN/conffiles"
+# conffiles: admin edits to these survive upgrades (the console config and the
+# autostart on/off + knobs).
+printf '%s\n' \
+  "/etc/kmscon/kmscon.conf" \
+  "/etc/default/kmscon-pi" > "$ROOT/DEBIAN/conffiles"
 
 install -m 0755 "$TPL/postinst" "$ROOT/DEBIAN/postinst"
 install -m 0755 "$TPL/postrm"   "$ROOT/DEBIAN/postrm"

@@ -23,6 +23,10 @@ case "$1" in
     # The vendored libtsm may ship as a private/shared object; refresh the
     # dynamic linker cache so the binary resolves it.
     ldconfig || true
+
+    # Console autostart ships INERT (Debian-correct). Point the admin at the
+    # opt-in switch; do NOT enable it here.
+    echo "Run 'sudo kmscon-pi enable' to start kmscon on the tty1 console (off by default)."
     ;;
 
   abort-upgrade|abort-remove|abort-deconfigure)
