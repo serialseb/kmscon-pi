@@ -30,8 +30,10 @@ STAGEDIR="${STAGEDIR:-$PWD/stage/$VARIANT}"
 BUILDROOT="${BUILDROOT:-$PWD/build/$VARIANT}"
 SRCDIR="$BUILDROOT/kmscon"
 
-# terminfo building blocks are vendored from upstream ncurses' terminfo.src
-# (see the "FIX TERMINFO" stage). Pin TERMINFO_SRC_REF to a snapshot tag for a
+# A CURRENT terminfo database is compiled from upstream ncurses' terminfo.src and
+# put on tic's search path (see Stage 4) so kmscon's own meson install step can
+# resolve the ~dozen use= building blocks in kmscon.ti that trixie's ncurses
+# (6.5.20250216) ships too old. Pin TERMINFO_SRC_REF to a snapshot tag for a
 # fully reproducible build; master is used by default so the authoritative,
 # current capability strings are always picked up.
 TERMINFO_SRC_REF="${TERMINFO_SRC_REF:-master}"
@@ -127,57 +129,44 @@ meson setup "$BUILDROOT/_build" --prefix=/usr \
 ninja -C "$BUILDROOT/_build" -j"$NJOBS"
 ok "kmscon built ($KMSCON_SHA, $VARIANT)"
 
-# --- stage 4: install into the staging tree -------------------------------
-log "Stage 4/5: install into staging tree ($STAGEDIR)"
+# --- stage 4: current terminfo DB, then install into the staging tree ------
+# kmscon's meson install runs scripts/terminfo/build_terminfo.py, which does
+# `tic -x -o <DESTDIR>/usr/share/terminfo scripts/terminfo/kmscon.ti`. That
+# entry pulls in ~a dozen interdependent building blocks (ansi+local/rca2/tabs,
+# ecma+index/standout/underline, report+da2, vt100+noapp, vt100+pf1-pf4,
+# vt220+pcedit/sfkeys/ufkeys, xterm+256setaf, ...) that trixie's ncurses ships
+# too OLD a copy of -> tic can't resolve the use= refs -> install aborts. FIX:
+# compile a CURRENT terminfo database from upstream ncurses' terminfo.src and put
+# it on tic's search path (TERMINFO_DIRS) so meson's OWN tic resolves every
+# block. Data-only and deterministic; no ncurses/glibc churn in the container.
+# (Enumerating the blocks by hand is hopeless — they reference each other.)
+log "Stage 4/5: build current terminfo DB, then install into staging tree"
+TI_DB="$BUILDROOT/terminfo-db"
+mkdir -p "$TI_DB"
+curl -fsSL "$TERMINFO_SRC_URL" -o "$BUILDROOT/terminfo.src" \
+  || die "failed to fetch terminfo.src from $TERMINFO_SRC_URL"
+# Compile the whole src. The old tic may warn/err on a few unrelated entries; we
+# only need the building blocks, so tolerate a non-zero exit and verify below.
+tic -x -o "$TI_DB" "$BUILDROOT/terminfo.src" 2>"$BUILDROOT/tic-db.log" || \
+  printf '\033[1;33m   ! tic reported issues compiling terminfo.src (see %s) — continuing\033[0m\n' "$BUILDROOT/tic-db.log"
+# Verify the blocks kmscon.ti needs are now resolvable via our DB.
+for blk in ecma+standout ecma+underline vt100+pf1-pf4 vt220+sfkeys xterm+256setaf; do
+  TERMINFO_DIRS="$TI_DB:" infocmp -x "$blk" >/dev/null 2>&1 \
+    || die "terminfo DB missing building block '$blk' (pin a newer TERMINFO_SRC_REF)"
+done
+ok "current terminfo DB built at $TI_DB"
+# Our DB first; trailing ':' appends the system default path. meson's
+# build_terminfo.py inherits this env, so its tic resolves use= from our DB.
+export TERMINFO_DIRS="$TI_DB:"
+
 rm -rf "$STAGEDIR"
 mkdir -p "$STAGEDIR"
 DESTDIR="$STAGEDIR" meson install -C "$BUILDROOT/_build" --no-rebuild
 ok "installed to $STAGEDIR"
 
-# --- FIX TERMINFO ---------------------------------------------------------
-# Approach (b): vendor the building blocks. kmscon ships scripts/terminfo/
-# kmscon.ti, whose entry does use=ecma+standout / ecma+underline /
-# vt100+pf1-pf4. trixie's ncurses (6.5.20250216) predates those building blocks,
-# so `tic` can't resolve them and the kmscon entry never compiles. We fetch the
-# authoritative definitions from upstream ncurses' terminfo.src, prepend them to
-# kmscon.ti in ONE file, and tic that file: tic resolves `use=` from entries
-# defined earlier in the same compile, so it needs nothing from the (too old)
-# system database. Chosen over apt-pinning a newer ncurses from sid because that
-# perturbs the build container (libtinfo/glibc churn) for a data-only fix; a
-# pinned terminfo.src URL is self-contained and deterministic.
-log "Fix terminfo: vendor building blocks + tic kmscon entry"
-TI_SRC="$SRCDIR/scripts/terminfo/kmscon.ti"
-[[ -f "$TI_SRC" ]] || die "kmscon.ti not found at $TI_SRC (upstream layout changed?)"
-
-TI_WORK="$BUILDROOT/terminfo"
-mkdir -p "$TI_WORK"
-curl -fsSL "$TERMINFO_SRC_URL" -o "$TI_WORK/terminfo.src" \
-  || die "failed to fetch terminfo.src from $TERMINFO_SRC_URL"
-
-# Extract a named terminfo entry (header line + tab-indented continuations, up
-# to the next blank line) by exact name match against the alias list.
-extract_entry() {
-  awk -v n="$1" '
-    index($0, n) == 1 && (substr($0, length(n)+1, 1) ~ /[|,]/) { f=1 }
-    f { print }
-    /^[[:space:]]*$/ { if (f) { print ""; f=0 } }
-  ' "$TI_WORK/terminfo.src"
-}
-
-: > "$TI_WORK/combined.ti"
-for blk in "ecma+standout" "ecma+underline" "vt100+pf1-pf4"; do
-  out="$(extract_entry "$blk")"
-  [[ -n "$out" ]] || die "building block '$blk' not found in terminfo.src (pin a newer TERMINFO_SRC_REF)"
-  printf '%s\n' "$out" >> "$TI_WORK/combined.ti"
-done
-cat "$TI_SRC" >> "$TI_WORK/combined.ti"
-
-# Compile into the stage's terminfo dir (-x = extended caps). tic still consults
-# the system DB for any standard blocks (e.g. xterm+256setaf) that DO exist.
-tic -x -s -o "$STAGEDIR/usr/share/terminfo" "$TI_WORK/combined.ti"
-
+# Verify kmscon's own terminfo entry actually shipped (the whole point of CI).
 KMSCON_TI="$STAGEDIR/usr/share/terminfo/k/kmscon"
-[[ -f "$KMSCON_TI" ]] || die "terminfo fix FAILED: $KMSCON_TI missing after tic"
+[[ -f "$KMSCON_TI" ]] || die "terminfo FAILED: $KMSCON_TI missing after meson install"
 ok "kmscon terminfo entry compiled: $KMSCON_TI"
 
 # --- stage 5: BUILDINFO + dependency report -------------------------------
@@ -203,6 +192,8 @@ if [[ -z "$KMSCON_VERSION" ]]; then
   )"
 fi
 KMSCON_VERSION="${KMSCON_VERSION:-v10.0.0}"
+# Debian's Version field must start with a digit — drop kmscon's leading 'v'.
+KMSCON_VERSION="${KMSCON_VERSION#v}"
 
 cat > "$STAGEDIR/BUILDINFO" <<EOF
 KMSCON_VERSION=${KMSCON_VERSION}
