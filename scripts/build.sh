@@ -192,6 +192,8 @@ if [[ -z "$KMSCON_VERSION" ]]; then
   )"
 fi
 KMSCON_VERSION="${KMSCON_VERSION:-v10.0.0}"
+# Debian's Version field must start with a digit — drop kmscon's leading 'v'.
+KMSCON_VERSION="${KMSCON_VERSION#v}"
 
 cat > "$STAGEDIR/BUILDINFO" <<EOF
 KMSCON_VERSION=${KMSCON_VERSION}
