@@ -1,0 +1,162 @@
+# Weekly arm64 build of kmscon for Raspberry Pi.
+# Builds two variants (pi3 software path, pi5 GPU path) as .deb packages and
+# publishes both to a single GitHub Release so the latest/download/ URLs in
+# install.sh resolve. See SPEC.md ("CI interface") for the binding contract.
+name: build
+
+on:
+  # Mondays 06:00 UTC.
+  schedule:
+    - cron: '0 6 * * 1'
+  # Manual trigger — needed to kick off the very first build.
+  workflow_dispatch:
+
+# contents:write  -> create/update Releases (release job).
+# pages:write + id-token:write -> deploy the apt feed to GitHub Pages (pages job).
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+# Never let two weekly runs (or a manual + scheduled run) overlap.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.variant }}
+    # Native arm64 runner (free for public repos) — no QEMU, so the build runs
+    # at full speed on real aarch64.
+    runs-on: ubuntu-24.04-arm
+    # trixie matches the target Pi userland; build.sh installs its own deps.
+    container: debian:trixie
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [pi3, pi5]
+    steps:
+      # The bare debian:trixie image has neither git nor CA certs, and
+      # actions/checkout@v4 shells out to git over HTTPS — install them first so
+      # checkout can clone. (build.sh installs every other build-dep itself.)
+      - name: Bootstrap git in container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Make scripts executable
+        run: chmod +x scripts/*.sh
+
+      - name: Build
+        run: scripts/build.sh ${{ matrix.variant }}
+
+      - name: Package
+        run: scripts/package.sh ${{ matrix.variant }}
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.variant }}
+          path: dist/kmscon-${{ matrix.variant }}_arm64.deb
+          if-no-files-found: error
+
+  release:
+    name: Publish weekly release
+    needs: build
+    # One release for both variants — runs once, not matrixed. No container
+    # needed; the runner image already has gh/node for the release action.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Compute date stamp
+        id: date
+        run: echo "stamp=$(date +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Download all .deb artifacts
+        uses: actions/download-artifact@v4
+        with:
+          # deb-pi3 and deb-pi5 both land flattened under dist/.
+          pattern: deb-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: weekly-${{ steps.date.outputs.stamp }}
+          name: weekly-${{ steps.date.outputs.stamp }}
+          files: |
+            dist/kmscon-pi3_arm64.deb
+            dist/kmscon-pi5_arm64.deb
+          # Move the `latest` pointer so releases/latest/download/ works.
+          make_latest: true
+          draft: false
+          prerelease: false
+
+  pages:
+    name: Publish signed apt feed (GitHub Pages)
+    # Consumes the build artifacts; runs independently of `release` (don't make
+    # release wait on Pages).
+    needs: build
+    # No container: the Pages actions (upload-pages-artifact / deploy-pages)
+    # need the runner's own node, so build the repo on the bare runner and
+    # apt-get the tooling we need.
+    runs-on: ubuntu-24.04-arm
+    # Required by deploy-pages; also surfaces the published URL in the UI.
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install apt repo tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils gnupg
+
+      - name: Download all .deb artifacts
+        uses: actions/download-artifact@v4
+        with:
+          # deb-pi3 and deb-pi5 both land flattened under debs/.
+          pattern: deb-*
+          path: debs
+          merge-multiple: true
+
+      - name: Import signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          # The feed is worthless unsigned — fail loudly if the secret is unset.
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "::error::GPG_PRIVATE_KEY secret is empty; cannot sign the apt feed." >&2
+            exit 1
+          fi
+          echo "$GPG_PRIVATE_KEY" | gpg --batch --import
+          # Grab the long key id of the (first) secret key we just imported.
+          KEY_ID="$(gpg --batch --list-secret-keys --with-colons \
+            | awk -F: '/^sec:/ { print $5; exit }')"
+          if [ -z "$KEY_ID" ]; then
+            echo "::error::no secret key found after import." >&2
+            exit 1
+          fi
+          echo "GPG_KEY_ID=$KEY_ID" >> "$GITHUB_ENV"
+          echo "Imported signing key $KEY_ID"
+
+      - name: Build signed apt repo into ./_site
+        env:
+          GPG_KEY_ID: ${{ env.GPG_KEY_ID }}
+        run: |
+          chmod +x scripts/make-apt-repo.sh
+          scripts/make-apt-repo.sh debs ./_site
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./_site
+
+      - name: Deploy to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v4

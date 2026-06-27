@@ -1,0 +1,35 @@
+#!/bin/sh
+# postinst — grant the VT/DRM capability and refresh the linker cache.
+# Idempotent and policy-correct: only acts on `configure`.
+set -e
+
+case "$1" in
+  configure)
+    # kmscon drives the VT and DRM master directly via the proven
+    # cap_sys_tty_config / --no-libseat path (see project HANDOVER §5), so the
+    # binary needs this file capability to run as a normal login user.
+    # setcap lives in libcap2-bin; if it's absent we warn but do NOT fail the
+    # install — the package stays usable (e.g. run by root, or cap added later).
+    if command -v setcap >/dev/null 2>&1; then
+      if ! setcap cap_sys_tty_config+ep /usr/bin/kmscon 2>/dev/null; then
+        echo "kmscon: warning: 'setcap cap_sys_tty_config+ep /usr/bin/kmscon'" \
+             "failed; set it manually before launching as a non-root user." >&2
+      fi
+    else
+      echo "kmscon: warning: setcap not found (install libcap2-bin); the" \
+           "cap_sys_tty_config capability was not set." >&2
+    fi
+
+    # The vendored libtsm may ship as a private/shared object; refresh the
+    # dynamic linker cache so the binary resolves it.
+    ldconfig || true
+    ;;
+
+  abort-upgrade|abort-remove|abort-deconfigure)
+    ;;
+
+  *)
+    ;;
+esac
+
+exit 0

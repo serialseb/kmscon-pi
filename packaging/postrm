@@ -1,0 +1,16 @@
+#!/bin/sh
+# postrm — best effort only; a removal must never fail.
+# The file capability is carried by the binary inode, so it disappears with the
+# file on remove/purge; nothing to undo there. We just refresh ldconfig.
+set -e
+
+case "$1" in
+  remove|purge|upgrade|disappear|failed-upgrade|abort-install|abort-upgrade)
+    ldconfig 2>/dev/null || true
+    ;;
+
+  *)
+    ;;
+esac
+
+exit 0
