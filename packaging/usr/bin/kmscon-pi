@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# kmscon-pi — enable/disable/inspect the kmscon console autostart.
+#
+# The autostart itself is a /etc/profile.d hook gated by /etc/default/kmscon-pi.
+# This CLI just flips the knobs in that conffile (in place, so your other edits
+# survive) and reports state. It deliberately does NOT start/stop kmscon now —
+# the switch takes effect on the next *tty1 console* login.
+set -euo pipefail
+
+CONF=/etc/default/kmscon-pi
+SELF="$(basename "$0")"
+
+die()  { echo "$SELF: $*" >&2; exit 1; }
+note() { echo "$SELF: $*"; }
+
+usage() {
+    cat >&2 <<EOF
+usage: $SELF <command>
+
+  enable [--watchdog|--no-watchdog] [--retries N] [--tty N]
+                 turn console autostart on (optionally set knobs at the same time)
+  disable        turn console autostart off
+  status         show current settings and whether kmscon is on a VT
+
+Notes:
+  * Off by default. enable/disable need root (they edit $CONF).
+  * Fires ONLY on the bare physical console (tty1, TERM=linux) — never over ssh.
+  * Takes effect on the next console login.
+EOF
+    exit 2
+}
+
+need_root() {
+    [ "$(id -u)" = 0 ] || die "must be root (try: sudo $SELF $1)"
+}
+
+# Ensure the conffile exists with sane defaults (e.g. if an admin deleted it).
+ensure_conf() {
+    [ -f "$CONF" ] && return 0
+    install -d -m 0755 "$(dirname "$CONF")"
+    cat > "$CONF" <<'EOF'
+# /etc/default/kmscon-pi — console autostart settings for kmscon-pi.
+# Managed by `kmscon-pi enable|disable`. See the package docs for details.
+KMSCON_PI_ENABLE=0
+KMSCON_PI_WATCHDOG=1
+KMSCON_PI_RETRIES=3
+KMSCON_PI_TTY=1
+EOF
+    chmod 0644 "$CONF"
+}
+
+# set_kv KEY VALUE — rewrite `KEY=...` in place, appending it if absent.
+set_kv() {
+    local key="$1" val="$2"
+    if grep -Eq "^[[:space:]]*${key}=" "$CONF"; then
+        sed -i -E "s|^[[:space:]]*${key}=.*|${key}=${val}|" "$CONF"
+    else
+        printf '%s=%s\n' "$key" "$val" >> "$CONF"
+    fi
+}
+
+# get_kv KEY [default] — read the current value from the conffile.
+get_kv() {
+    local v
+    v="$(sed -n -E "s|^[[:space:]]*$1=([^#]*).*|\1|p" "$CONF" 2>/dev/null | tail -n1)"
+    v="${v%"${v##*[![:space:]]}"}"   # rstrip
+    [ -n "$v" ] && { echo "$v"; return; }
+    echo "${2:-}"
+}
+
+# Warn (do not fail) if the console user lacks the groups kmscon needs to run
+# as non-root. SUDO_USER is the human who ran `sudo kmscon-pi …`.
+check_groups() {
+    local u="${SUDO_USER:-$(id -un)}"
+    [ "$u" = root ] && return 0
+    local g missing=""
+    for g in video input; do
+        id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx "$g" || missing="$missing $g"
+    done
+    if [ -n "$missing" ]; then
+        note "warning: user '$u' is not in:$missing — kmscon needs both to run as non-root."
+        note "         fix with: sudo usermod -aG video,input $u   (re-login to apply)"
+    fi
+}
+
+cmd_enable() {
+    need_root enable
+    ensure_conf
+    local wd="" rt="" tty=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --watchdog)    wd=1 ;;
+            --no-watchdog) wd=0 ;;
+            --retries)     shift; [ $# -gt 0 ] || die "--retries needs a number"
+                           case "$1" in (''|*[!0-9]*) die "--retries: not a number: $1";; esac
+                           rt="$1" ;;
+            --retries=*)   rt="${1#*=}"; case "$rt" in (''|*[!0-9]*) die "--retries: not a number: $rt";; esac ;;
+            --tty)         shift; [ $# -gt 0 ] || die "--tty needs a number"
+                           case "$1" in (''|*[!0-9]*) die "--tty: not a number: $1";; esac
+                           tty="$1" ;;
+            --tty=*)       tty="${1#*=}"; case "$tty" in (''|*[!0-9]*) die "--tty: not a number: $tty";; esac ;;
+            *)             die "unknown option: $1" ;;
+        esac
+        shift
+    done
+    set_kv KMSCON_PI_ENABLE 1
+    [ -n "$wd" ]  && set_kv KMSCON_PI_WATCHDOG "$wd"
+    [ -n "$rt" ]  && set_kv KMSCON_PI_RETRIES  "$rt"
+    [ -n "$tty" ] && set_kv KMSCON_PI_TTY      "$tty"
+    note "console autostart ENABLED."
+    check_groups
+    cmd_status
+    note "takes effect on the next login on tty${tty:-$(get_kv KMSCON_PI_TTY 1)}."
+}
+
+cmd_disable() {
+    need_root disable
+    ensure_conf
+    set_kv KMSCON_PI_ENABLE 0
+    note "console autostart DISABLED (takes effect on the next console login)."
+    cmd_status
+}
+
+cmd_status() {
+    if [ -f "$CONF" ]; then
+        local en wd rt tty
+        en="$(get_kv KMSCON_PI_ENABLE 0)"
+        wd="$(get_kv KMSCON_PI_WATCHDOG 1)"
+        rt="$(get_kv KMSCON_PI_RETRIES 3)"
+        tty="$(get_kv KMSCON_PI_TTY 1)"
+        echo "config ($CONF):"
+        echo "  enabled   : $en   ($( [ "$en" = 1 ] && echo 'autostart on' || echo 'off' ))"
+        echo "  watchdog  : $wd"
+        echo "  retries   : $rt"
+        echo "  tty       : $tty"
+    else
+        echo "config: $CONF not present (autostart off)."
+    fi
+    if pgrep -x kmscon >/dev/null 2>&1; then
+        echo "runtime   : kmscon is running (on a VT)."
+    else
+        echo "runtime   : kmscon is not currently running."
+    fi
+}
+
+[ $# -ge 1 ] || usage
+cmd="$1"; shift
+case "$cmd" in
+    enable)  cmd_enable "$@" ;;
+    disable) cmd_disable ;;
+    status)  cmd_status ;;
+    -h|--help|help) usage ;;
+    *)       die "unknown command: $cmd (try: $SELF --help)" ;;
+esac

@@ -1,0 +1,32 @@
+# /etc/default/kmscon-pi — console autostart settings for kmscon-pi.
+#
+# This file is a Debian conffile: your edits here survive package upgrades.
+# Normally you do NOT edit it by hand — use the CLI, which rewrites the
+# relevant line in place and is the supported way to flip the switch:
+#
+#     sudo kmscon-pi enable          # turn console autostart on
+#     sudo kmscon-pi disable         # turn it off
+#     sudo kmscon-pi status          # show current settings
+#
+# How it works: on a *bare physical console* login on tty1 (TERM=linux), a
+# /etc/profile.d hook launches kmscon for the logging-in user. It never fires
+# over ssh (TERM is not "linux", tty is a pts), and never recurses inside
+# kmscon's own child shell. A failed takeover drops you to a normal shell —
+# it can't lock you out.
+
+# Master switch. 0 = off (inert, the Debian-correct default), 1 = on.
+# Toggled by `kmscon-pi enable` / `kmscon-pi disable`.
+KMSCON_PI_ENABLE=0
+
+# Hang-proof watchdog. 1 = on (recommended). If kmscon doesn't reach a working
+# display within ~10s the watchdog kills it and un-sticks the keyboard, so the
+# login falls through to a normal shell instead of a black, can't-switch lock.
+KMSCON_PI_WATCHDOG=1
+
+# How many times to (re)try the launch before giving up and dropping to a plain
+# shell. Retry only helps transient GPU/DRM-master contention at boot; it does
+# NOT fix the underlying desktop GPU-handover race.
+KMSCON_PI_RETRIES=3
+
+# Virtual terminal kmscon takes over. The autostart only fires on this tty.
+KMSCON_PI_TTY=1

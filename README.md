@@ -104,12 +104,61 @@ automatically the way the apt feed does.
   (see [Caveats](#caveats)).
 - `/etc/kmscon/kmscon.conf` — the shipped console config, installed as a
   **conffile** (your edits survive upgrades).
+- `/usr/bin/kmscon-pi` — CLI to `enable`/`disable`/`status` the console
+  autostart.
+- `/usr/bin/kmscon-pi-launch` — the launcher (proven takeover + hang-proof
+  watchdog), sourced by the login-shell hook below.
+- `/etc/profile.d/zz-kmscon-pi.sh` — login-shell hook that fires the launcher,
+  gated on the conffile and on being the bare tty1 console.
+- `/etc/default/kmscon-pi` — the autostart conffile (on/off + watchdog/retries/
+  tty knobs); ships with autostart **off**.
 - `postinst` runs `setcap cap_sys_tty_config+ep /usr/bin/kmscon` so it can drive
   the VT/DRM without running as root, then `ldconfig`.
 
-## Running it
+## Enable on the console
 
-The capability is already set by the package, so a minimal correct launch is:
+The package installs the autostart machinery **off by default** (Debian-correct —
+installing it doesn't change your boot). Turn it on with one command:
+
+```sh
+sudo kmscon-pi enable
+```
+
+That's it — on the next login on the **physical console (tty1)**, the shell hands
+the session to kmscon. It's **console-only**: it fires only when `TERM=linux` on
+`/dev/tty1`, so it **never** triggers over ssh (you keep your normal pts shell)
+and never recurses inside kmscon's own child shell.
+
+```sh
+sudo kmscon-pi enable --no-watchdog     # enable without the hang-proof watchdog
+sudo kmscon-pi enable --retries 5        # try the takeover up to 5 times
+sudo kmscon-pi enable --tty 2            # take over tty2 instead of tty1
+sudo kmscon-pi disable                   # turn it back off
+kmscon-pi status                         # show current settings + whether kmscon is on a VT
+```
+
+Settings live in the conffile `/etc/default/kmscon-pi` (your edits survive
+upgrades); `enable`/`disable` just rewrite the relevant line.
+
+**No lockout.** A **watchdog** (on by default) watches kmscon's startup log; if
+the VT takeover doesn't reach a working display within ~10s it kills kmscon and
+un-sticks the keyboard, so the login falls through to an ordinary shell instead
+of a black, can't-switch-VT screen. If a takeover fails, the launcher retries
+(default 3×) and, failing that, drops you to a normal shell with a short hint and
+the tail of `~/.kmscon.log` (full breadcrumb in `~/.kmscon.outcome`).
+
+**The console user must be in the `video` and `input` groups** — kmscon needs
+both to drive the GPU/keyboard as a non-root user (`enable` warns if they're
+missing):
+
+```sh
+sudo usermod -aG video,input "$USER"     # then log out and back in
+```
+
+### Test it by hand
+
+The capability is already set by the package, so you can launch kmscon directly
+without enabling autostart:
 
 ```sh
 TERM=xterm-256color COLORTERM=truecolor \
@@ -121,10 +170,14 @@ TERM=xterm-256color COLORTERM=truecolor \
 - `COLORTERM=truecolor` enables 24-bit colour even though the terminfo entry is
   256-colour.
 
-The full console-autostart story (tty1 `.bashrc` launch, hang-proof watchdog,
-the `kmscon-cap` two-binary layout) lives in the source recipe over in
-[`serialseb/seb.house`](https://github.com/serialseb/seb.house) under
-`deb/pi/vt/` — it's intentionally not reproduced here.
+### Reliability caveat (honest)
+
+Roughly **1 console takeover in ~8 misses** at boot. The retry loop papers over
+the *transient* cases but is not a real fix: the root cause is the Pi desktop's
+GPU handover racing kmscon for DRM master. It's a hardware/integration issue
+debugged on real Pi hardware — the watchdog guarantees you're never locked out,
+which is the property that matters. The fuller source recipe lives in
+[`serialseb/seb.house`](https://github.com/serialseb/seb.house) under `deb/pi/vt/`.
 
 ## Caveats
 

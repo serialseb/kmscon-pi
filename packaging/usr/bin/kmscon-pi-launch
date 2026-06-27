@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# kmscon-pi-launch — hand the current tty1 console login over to kmscon.
+#
+# This is *sourced* by /etc/profile.d/zz-kmscon-pi.sh (so that a successful
+# kmscon session can log the outer shell out). Because it runs inside the user's
+# login shell it MUST NOT set global shell options (no `set -euo pipefail`) and
+# MUST NOT `exit` on failure — on any failure it `return`s and the login falls
+# through to a normal shell. It only `exit`s (logs out) after kmscon has run a
+# full session, exactly like the proven on-Pi .bashrc recipe it ports.
+#
+# All knobs come from /etc/default/kmscon-pi (already sourced by the profile.d
+# hook, re-sourced here so the script is also safe to source directly):
+#   KMSCON_PI_WATCHDOG  1=hang-proof watchdog on (default), 0=off
+#   KMSCON_PI_RETRIES   launch attempts before giving up (default 3)
+#   KMSCON_PI_TTY       VT to take over (default 1)
+#
+# NOTE on retries: retrying only papers over *transient* GPU/DRM-master
+# contention (the ~1-in-8 takeover miss at boot). It does NOT fix the root
+# cause, which is the desktop's GPU handover racing kmscon for DRM master —
+# that's a hardware/integration problem, out of scope for this launcher.
+
+__kmscon_pi_launch() {
+    local bin=/usr/bin/kmscon
+    command -v "$bin" >/dev/null 2>&1 || bin="$(command -v kmscon 2>/dev/null)"
+    [ -n "$bin" ] && [ -x "$bin" ] || return 0          # nothing to launch
+
+    local name="${bin##*/}"
+    local vt="${KMSCON_PI_TTY:-1}"
+    local watchdog="${KMSCON_PI_WATCHDOG:-1}"
+    local retries="${KMSCON_PI_RETRIES:-3}"
+    case "$retries" in (''|*[!0-9]*) retries=3 ;; esac
+    [ "$retries" -ge 1 ] 2>/dev/null || retries=1
+
+    local log="$HOME/.kmscon.log"
+    local outcome="$HOME/.kmscon.outcome"
+
+    local attempt rc=1 ok=0
+    for (( attempt=1; attempt<=retries; attempt++ )); do
+        : > "$log" 2>/dev/null || true
+
+        # HANG-PROOF WATCHDOG: success = log shows 'terminal: Display' within
+        # ~10s. If it doesn't, kmscon never took the VT — kill it (TERM, then
+        # KILL) and un-stick the keyboard so we land on a usable shell, never a
+        # black, can't-switch-VT lock. Gated by KMSCON_PI_WATCHDOG.
+        local wd=
+        if [ "$watchdog" = 1 ]; then
+            ( ok=0
+              for _ in $(seq 10); do
+                  sleep 1
+                  grep -q 'terminal: Display' "$log" 2>/dev/null && { ok=1; break; }
+              done
+              if [ "$ok" != 1 ]; then
+                  pkill -x "$name" 2>/dev/null; sleep 2
+                  pkill -9 -x "$name" 2>/dev/null
+                  kbd_mode -a 2>/dev/null
+              fi ) >/dev/null 2>&1 &
+            wd=$!
+        fi
+
+        # The proven launch. Invariants (do not "tidy"):
+        #  --vt=N --no-libseat --term xterm-256color --verbose --login
+        #  argv[0] after `--` is the ABSOLUTE /usr/bin/env (kmscon execs it)
+        #  inject TERM/COLORTERM/LANG/LC_ALL/XDG_RUNTIME_DIR into the child
+        #  KMSCON_PI_ACTIVE=1 marks the child shell so profile.d won't recurse
+        #  $SHELL -l is the session shell; kmscon's stderr → the watched log
+        "$bin" --vt="$vt" --no-libseat --term xterm-256color --verbose --login -- \
+            /usr/bin/env "HOME=$HOME" "USER=$USER" "LOGNAME=$USER" \
+            "TERM=xterm-256color" "COLORTERM=truecolor" \
+            "LANG=C.UTF-8" "LC_ALL=C.UTF-8" \
+            "KMSCON_PI_ACTIVE=1" \
+            "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
+            "$SHELL" -l 2>"$log"
+        rc=$?
+
+        [ -n "$wd" ] && kill "$wd" 2>/dev/null
+
+        # If 'terminal: Display' appeared, kmscon ran the whole interactive
+        # session and has now exited cleanly → we're done, log out.
+        if grep -q 'terminal: Display' "$log" 2>/dev/null; then
+            ok=1
+            break
+        fi
+
+        # Failed takeover. Un-stick the keyboard and, if attempts remain, give
+        # the GPU/DRM a moment to settle and try again.
+        kbd_mode -a 2>/dev/null
+        if [ "$attempt" -lt "$retries" ]; then
+            sleep 2
+        fi
+    done
+
+    # Breadcrumb for debugging the 1-in-8: keep the last ~60 lines of the last
+    # attempt's log plus a one-line verdict.
+    {
+        printf '== %s  attempt(s)=%s  watchdog=%s  result=%s rc=%s ==\n' \
+            "$(date 2>/dev/null)" "$attempt" "$watchdog" \
+            "$( [ "$ok" = 1 ] && echo ok || echo fail )" "$rc"
+        tail -n 60 "$log" 2>/dev/null
+    } > "$outcome" 2>/dev/null || true
+
+    if [ "$ok" = 1 ]; then
+        # kmscon owned the whole session; nothing left to do in this shell.
+        exit 0
+    fi
+
+    # All attempts failed — be honest, show a hint, and fall through to a
+    # normal login shell (NEVER a lockout).
+    echo "kmscon-pi: console takeover failed after ${retries} attempt(s); dropping to a shell." >&2
+    echo "kmscon-pi: see ${log} (last lines below) and 'kmscon-pi status'." >&2
+    tail -n 8 "$log" 2>/dev/null >&2
+    return 1
+}
+
+__kmscon_pi_launch
+unset -f __kmscon_pi_launch 2>/dev/null || true
